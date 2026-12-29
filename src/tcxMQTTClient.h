@@ -43,6 +43,13 @@ public:
 
     // Connect to broker. Blocks until CONNACK or timeout (default 5s).
     // clientId empty -> auto-generated. username empty -> anonymous.
+    //
+    // Web: never blocks. Returns true when the connection attempt has
+    // STARTED; the result arrives over the next frames (call update() every
+    // frame): onConnect / isConnected() on success, onError on failure.
+    // publish() and subscribe() may be called right after connect() returns;
+    // they are queued and sent once connected. `host` may carry a path
+    // ("broker.example.com/mqtt") for brokers that serve MQTT on one.
     bool connect(const std::string& host, int port,
                  const std::string& clientId = "",
                  const std::string& username = "",
@@ -57,6 +64,8 @@ public:
     // -------------------------------------------------------------------------
     // Pub/Sub
     // -------------------------------------------------------------------------
+    // Web: returns true when the request is queued; the broker's refusal
+    // (if any) arrives later through onError.
     bool subscribe(const std::string& topic, int qos = 0);
     bool unsubscribe(const std::string& topic);
 
@@ -68,6 +77,8 @@ public:
     //   - Returned-true does NOT guarantee broker delivery — wire errors
     //     surface via onError. Suitable for fire-and-forget QoS 0; QoS 1/2
     //     in-flight bookkeeping happens internally on the send thread.
+    //   - Web: only QoS 0 is supported. qos 1 or 2 returns false and fires
+    //     one onError per call (no PUBACK wait is possible without blocking).
     //   - Queue is bounded (256 entries). On overflow the OLDEST queued
     //     messages are dropped, with a throttled warning log. Preview-style
     //     producers (last-value-wins) benefit; QoS 1/2 producers that need
@@ -115,6 +126,8 @@ public:
 
     // Auto-reconnect — when the link drops, retry connect() on a
     // background thread with the same credentials. Disabled by default.
+    // Web: same behavior from update() instead of a thread; it also retries
+    // when the first attempt fails (connect() has no result to act on there).
     // On each successful reconnect, onConnect fires again; listeners
     // should re-subscribe there if they care (subscriptions are not
     // remembered by this client).
@@ -137,6 +150,9 @@ public:
     // Must be called BEFORE connect() (or after disconnect()). Returns
     // false and ignores the transport if currently connected. Passing
     // nullptr resets to the default plain TcpClient.
+    //
+    // Web: a custom transport (TLS) cannot be used; this returns false and
+    // fires onError. Use a wss:// WebSocket URL instead (README, Web section).
     bool setTransport(std::unique_ptr<::trussc::TcpClient> transport);
 
 private:

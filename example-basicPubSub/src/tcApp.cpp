@@ -16,6 +16,12 @@
  * (TCXMQTT_HOST / TCXMQTT_PORT / TCXMQTT_USER / TCXMQTT_PASS / TCXMQTT_TOPIC)
  * if set, otherwise the defaults in tcApp.h target a local mosquitto at
  * localhost:1883.
+ *
+ * Web build: there are no environment variables, so the defaults apply
+ * (localhost:9001, the broker's WebSocket listener), and connect() only
+ * starts the connection; the status line shows when it is up. subscribe()
+ * called right after connect() is sent once the connection is up. See the
+ * README, Web section.
  */
 
 #include "tcApp.h"
@@ -32,9 +38,17 @@ void tcApp::setup() {
     if (const char* v = std::getenv("TCXMQTT_PASS"))  pass_  = v;
     if (const char* v = std::getenv("TCXMQTT_TOPIC")) topic_ = v;
 
+    // Transport errors (broker down, refused, wrong WebSocket path ...) arrive
+    // here; on the web connect() cannot report them by its return value.
+    errorListener_ = mqtt_.onError.listen([this](string& s) {
+        addLog("error: " + s);
+    });
+
     addLog("Connecting to " + host_ + ":" + to_string(port_) + " ...");
     if (mqtt_.connect(host_, port_, /*clientId*/"", user_, pass_)) {
-        addLog("Connected. Subscribing to: " + topic_);
+        // Native: connected here. Web: the attempt has started and the
+        // subscription is sent as soon as it is up.
+        addLog("Subscribing to: " + topic_);
         mqtt_.subscribe(topic_);
     } else {
         addLog("CONNECT failed");

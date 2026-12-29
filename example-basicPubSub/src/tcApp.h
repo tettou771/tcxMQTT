@@ -24,10 +24,17 @@ public:
 
 private:
     MQTTClient mqtt_;
+    EventListener errorListener_;
 
     // Match these to your broker
     string host_    = "localhost";
+#ifdef __EMSCRIPTEN__
+    // Web: the browser speaks WebSocket, so this is the broker's WebSocket
+    // listener (mosquitto: `listener 9001` + `protocol websockets`).
+    int    port_    = 9001;
+#else
     int    port_    = 1883;
+#endif
     string user_;
     string pass_;
     string topic_   = "tcxMQTT/test";

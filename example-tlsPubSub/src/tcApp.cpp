@@ -58,7 +58,7 @@ void tcApp::setup() {
         }
     }
     if (!mqtt_.setTransport(std::move(tls))) {
-        addLog("setTransport rejected (already connected?)");
+        addLog("setTransport rejected (already connected, or Web: no TLS here, use wss://)");
         return;
     }
 
