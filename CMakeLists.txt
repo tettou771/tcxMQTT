@@ -42,4 +42,11 @@ if(NOT MSVC)
     )
 endif()
 
+# Web (Emscripten): the browser reaches an MQTT broker over WebSocket, and
+# brokers require the WebSocket subprotocol "mqtt" (Emscripten defaults to
+# "binary"). INTERFACE so it lands on the app's link line, not on this library.
+if(EMSCRIPTEN)
+    target_link_options(tcxMQTT INTERFACE -sWEBSOCKET_SUBPROTOCOL=mqtt)
+endif()
+
 message(STATUS "[tcxMQTT] Addon loaded")

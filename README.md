@@ -26,6 +26,7 @@ TrussC's network layer works).
 - Username / password auth (anonymous if both empty)
 - **TLS / MQTTS** via the `tcxTls` addon — see `example-tlsPubSub/`
   and the *Transport (TLS)* section below.
+- **Web builds** over MQTT-over-WebSocket — see the *Web* section below.
 
 ## Install
 
@@ -40,9 +41,9 @@ then `trusscli update` and `trusscli build`.
 
 ## Examples
 
-- `example-basicPubSub/` — sync polling style, plain TCP
-- `example-asyncPubSub/` — event listener style, plain TCP
-- `example-tlsPubSub/` — async + MQTTS over `tcxTls`
+- `example-basicPubSub/` — sync polling style, plain TCP (Web: WebSocket)
+- `example-asyncPubSub/` — event listener style, plain TCP (Web: WebSocket)
+- `example-tlsPubSub/` — async + MQTTS over `tcxTls` (not for Web)
 
 Both examples read broker connection details from environment variables so
 passwords don't end up in the repo:
@@ -58,7 +59,8 @@ TCXMQTT_TOPIC=tcxMQTT/test \
 ```
 
 Without env vars they default to `localhost:1883` — handy for running a
-throwaway `mosquitto -p 1883` locally.
+throwaway `mosquitto -p 1883` locally. (Web builds have no environment
+variables and default to `localhost:9001`, see *Web* below.)
 
 ## API sketch
 
@@ -118,6 +120,109 @@ mqtt.connect("broker.example.com", 8883, /*clientId*/ "", "alice", "s3cret");
 `setTransport(nullptr)` resets back to plain TCP. The call is rejected
 while connected — call `disconnect()` first if you want to switch
 transports at runtime.
+
+## Web (browser, Emscripten)
+
+The addon runs in Web builds too. A browser cannot open a raw TCP socket, so
+it talks to the broker over **MQTT-over-WebSocket**. The addon sets the
+required WebSocket subprotocol (`mqtt`) for you.
+
+**The broker needs a WebSocket listener.** For mosquitto, add two lines next
+to the usual `listener 1883`:
+
+```
+listener 9001
+protocol websockets
+```
+
+Then connect to that port from code (the Web build has no environment
+variables, so host, port and credentials come from your code):
+
+```cpp
+// tcApp.h
+MQTTClient mqtt;
+
+// tcApp.cpp
+void tcApp::setup() {
+    mqtt.connect("localhost", 9001);     // returns at once
+    mqtt.subscribe("hello/world");       // queued, sent when connected
+}
+
+void tcApp::update() {
+    mqtt.update();                       // every frame: receives, pings, sends
+}
+```
+
+`example-basicPubSub` and `example-asyncPubSub` use `localhost:9001` on Web
+and run without edits against such a broker.
+
+### How it differs from native
+
+- **`connect()` does not block.** It returns `true` when the attempt has
+  *started*; the result arrives over the next frames: `onConnect` and
+  `isConnected()` on success, `onError` on failure (broker down, refused,
+  wrong path, subprotocol rejected). `connect()` returns `false` only when
+  the attempt could not even be started.
+- **Everything is driven by `update()`.** There are no threads on the Web.
+  `update()` receives, answers keep-alive pings and sends. Call it once per
+  frame. Frames have to keep running: no frames means no receiving and no
+  keep-alive.
+- **`subscribe()` / `publish()` right after `connect()`** are queued and
+  sent as soon as the broker accepts the connection (at most 256 queued
+  entries, oldest dropped first). Once the connection is lost, they return
+  `false` again, as on native. `subscribe()` returning `true` means "queued";
+  a refusal from the broker arrives through `onError`.
+- **QoS 0 only for publishing.** `publish(..., qos = 1 or 2)` returns `false`
+  and fires one `onError` per call: confirming delivery would mean waiting
+  for the broker's ack, which a frame-driven client cannot do without
+  stalling the frame. Receiving works at any QoS (the acks are sent for you),
+  so subscribing with `qos = 1` is fine.
+- **Auto-reconnect** works (`setAutoReconnect(true, retryMs)`); the retry
+  runs from `update()`. On Web it also retries when the *first* attempt
+  fails, because `connect()` has no result to react to. Re-subscribe in
+  `onConnect` as on native. Messages queued before the connection dropped
+  are discarded.
+- **Last Will, retained messages, wildcards, username / password** are
+  unchanged.
+- **Receive limits** are the same as native: packets larger than 2 KB are
+  dropped, at most 1 MiB is buffered, and a malformed packet header ends
+  the session.
+
+### URL, path and TLS
+
+The page connects to `ws://<host>:<port>/`. Passwords are sent in the clear
+over `ws://`; use `wss://` for anything but a local broker. A page served
+over `https://` is not allowed to open `ws://` at all (mixed content), so it
+needs `wss://` anyway.
+
+- **A path** (brokers such as EMQX, HiveMQ or AWS IoT serve MQTT on
+  `/mqtt`): put it after the host, `mqtt.connect("broker.example.com/mqtt", 8083)`.
+- **`wss://`**: TLS is done by the browser, not by the addon, so no
+  certificate code is involved. The scheme is an Emscripten link setting,
+  `-sWEBSOCKET_URL=wss://`, for example when configuring the web build:
+
+  ```bash
+  cmake --preset web -DCMAKE_EXE_LINKER_FLAGS=-sWEBSOCKET_URL=wss://
+  ```
+
+  Emscripten's other route, `Module['websocket'] = { url: 'wss://' }`, only
+  works when it is set in the page before the program starts (it needs a
+  custom HTML shell); assigning it from C++ afterwards has no effect.
+
+- **`setTransport()` / `tcxTls` cannot be used on Web.** `setTransport()`
+  with a `TlsClient` returns `false` and fires `onError` telling you to use
+  `wss://`. `example-tlsPubSub` therefore does not run on Web.
+
+### Not supported / not verified on Web
+
+- Publishing with QoS 1 / 2 (see above).
+- A real `wss://` broker was not tested (it needs a certificate). Tested:
+  the link setting makes the page open `wss://host:port/` (a plain-text
+  test broker answered by a failed TLS handshake and `onError`).
+- Browsers other than Chrome, and a background tab: browsers stop calling
+  `requestAnimationFrame` for hidden tabs, so no frames means no
+  keep-alive pings and the broker may drop the client (with auto-reconnect it
+  should come back when the tab is shown again; not tested).
 
 ## License
 

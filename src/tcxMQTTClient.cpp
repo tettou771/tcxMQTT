@@ -74,6 +74,10 @@ struct MQTTClient::Impl {
     // caller. See sendLoop() for the drain. Bounded queue, drop-oldest on
     // overflow (preview state is "last value wins"; old frames are stale).
     struct OutMsg {
+        // Subscribe / Unsubscribe travel through the same queue on Web only
+        // (see pumpWeb()); native builds only ever queue Publish.
+        enum class Kind { Publish, Subscribe, Unsubscribe };
+        Kind kind = Kind::Publish;
         std::string topic;
         std::vector<uint8_t> payload;
         int  qos    = 0;
@@ -140,6 +144,33 @@ struct MQTTClient::Impl {
     std::atomic<bool> connected{false};
     std::mutex lwMutex;  // serialize lwmqtt_* calls
 
+#ifdef __EMSCRIPTEN__
+    // ---- web: single-threaded, driven from update() -------------------------
+    // No threads and no blocking calls. connect() only starts an attempt;
+    // pumpWeb() (called from MQTTClient::update()) advances this state machine
+    // one non-blocking step per frame. All web-only code lives together in the
+    // "Web path" section at the end of this file.
+    enum class WebState { Idle, TransportConnecting, AwaitConnack, Connected, RetryWait };
+    WebState webState = WebState::Idle;
+    bool     webUserAttempt = false;  // attempt started by connect() (publish/subscribe may queue)
+    int64_t  webDeadline = 0;         // attempt timeout, or next retry time (nowMs())
+    bool     webSendOnly = false;     // netRead() must not wait or consume (see netReadWeb)
+    static constexpr size_t WEB_MAX_PACKETS_PER_FRAME = 1024;
+
+    lwmqtt_err_t netReadWeb(uint8_t* buf, size_t len, size_t* read);
+    bool webConnect(const std::string& host, int port, const std::string& clientId,
+                    const std::string& username, const std::string& password, int timeoutMs);
+    void webDisconnect();
+    bool webStartAttempt(bool userAttempt);
+    bool webAccepting() const;
+    bool webEnqueue(OutMsg&& m);
+    void webFail(const std::string& why);    // attempt failed or session lost
+    int  webPeekPacket(size_t& total);       // 1 complete, 0 need more, -1 malformed
+    bool webTakePacket(std::vector<uint8_t>& out, size_t total);
+    void webFlushQueue();
+    void pumpWeb();
+#endif
+
     // ---- lwmqtt callbacks --------------------------------------------------
     static lwmqtt_err_t netRead(void* ref, uint8_t* buf, size_t len, size_t* read, uint32_t timeoutMs);
     static lwmqtt_err_t netWrite(void* ref, uint8_t* buf, size_t len, size_t* sent, uint32_t timeoutMs);
@@ -162,6 +193,10 @@ struct MQTTClient::Impl {
                         const uint8_t* data, size_t len,
                         int qos, bool retain);
     bool tryConnectInternal();   // TCP + MQTT CONNECT using saved credentials
+    // Builds the CONNECT packet from the saved credentials and runs
+    // lwmqtt_connect() with the given timeout.
+    lwmqtt_err_t connectPacket(uint32_t timeoutMs, lwmqtt_return_code_t& rc);
+    void pushOut(OutMsg&& m);    // bounded send queue, drop-oldest
 };
 
 // =============================================================================
@@ -173,6 +208,10 @@ lwmqtt_err_t MQTTClient::Impl::netRead(void* ref, uint8_t* buf, size_t len,
     auto* self = static_cast<Impl*>(ref);
     *read = 0;
 
+#ifdef __EMSCRIPTEN__
+    (void)timeoutMs;
+    return self->netReadWeb(buf, len, read);
+#else
     auto deadline = std::chrono::steady_clock::now()
                   + std::chrono::milliseconds(timeoutMs);
 
@@ -201,6 +240,7 @@ lwmqtt_err_t MQTTClient::Impl::netRead(void* ref, uint8_t* buf, size_t len,
         }
     }
     return LWMQTT_SUCCESS;
+#endif
 }
 
 lwmqtt_err_t MQTTClient::Impl::netWrite(void* ref, uint8_t* buf, size_t len,
@@ -376,34 +416,9 @@ void MQTTClient::Impl::yieldLoop() {
     yieldRunning = false;
 }
 
-// Used both by MQTTClient::connect() (initial connect) and by yieldLoop()
-// (reconnect path). All connection parameters come from the saved last*
-// fields; the caller is responsible for setting them before invoking us.
-bool MQTTClient::Impl::tryConnectInternal() {
-    if (connected) return true;
-    {
-        std::lock_guard<std::mutex> lk(rxMutex);
-        rxBuf.clear();
-        rxClosed = false;
-    }
-
-    if (!tcp->connect(lastHost, lastPort)) {
-        enqueueError("transport connect failed");
-        return false;
-    }
-    // Wait briefly for the transport (TCP/TLS handshake) to come up.
-    auto deadline = std::chrono::steady_clock::now()
-                  + std::chrono::milliseconds(lastTimeoutMs);
-    while (!tcp->isConnected()
-           && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (!tcp->isConnected()) {
-        enqueueError("transport connect timeout");
-        tcp->disconnect();
-        return false;
-    }
-
+// CONNECT packet from the saved credentials; shared by the native connect path
+// (tryConnectInternal) and the web path (pumpWeb).
+lwmqtt_err_t MQTTClient::Impl::connectPacket(uint32_t timeoutMs, lwmqtt_return_code_t& rc) {
     // Build CONNECT options
     lwmqtt_connect_options_t opts = lwmqtt_default_connect_options;
     std::string cid = lastClientId;
@@ -445,9 +460,42 @@ bool MQTTClient::Impl::tryConnectInternal() {
     lwmqtt_err_t e;
     {
         std::lock_guard<std::mutex> lk(lwMutex);
-        e = lwmqtt_connect(&lw, &opts, willPtr, lastTimeoutMs);
+        e = lwmqtt_connect(&lw, &opts, willPtr, timeoutMs);
     }
-    lwmqtt_return_code_t rc = opts.return_code;
+    rc = opts.return_code;
+    return e;
+}
+
+// Used both by MQTTClient::connect() (initial connect) and by yieldLoop()
+// (reconnect path). All connection parameters come from the saved last*
+// fields; the caller is responsible for setting them before invoking us.
+bool MQTTClient::Impl::tryConnectInternal() {
+    if (connected) return true;
+    {
+        std::lock_guard<std::mutex> lk(rxMutex);
+        rxBuf.clear();
+        rxClosed = false;
+    }
+
+    if (!tcp->connect(lastHost, lastPort)) {
+        enqueueError("transport connect failed");
+        return false;
+    }
+    // Wait briefly for the transport (TCP/TLS handshake) to come up.
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::milliseconds(lastTimeoutMs);
+    while (!tcp->isConnected()
+           && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (!tcp->isConnected()) {
+        enqueueError("transport connect timeout");
+        tcp->disconnect();
+        return false;
+    }
+
+    lwmqtt_return_code_t rc = LWMQTT_UNKNOWN_RETURN_CODE;
+    lwmqtt_err_t e = connectPacket((uint32_t)lastTimeoutMs, rc);
     if (e != LWMQTT_SUCCESS || rc != LWMQTT_CONNECTION_ACCEPTED) {
         enqueueError("CONNECT failed err=" + std::to_string((int)e)
                      + " rc=" + std::to_string((int)rc));
@@ -469,7 +517,11 @@ bool MQTTClient::Impl::tryConnectInternal() {
 // (user-supplied subclass, typically TlsClient). Replaces any existing
 // subscriptions — old EventListeners RAII-detach when overwritten.
 void MQTTClient::Impl::wireTransport() {
+#ifndef __EMSCRIPTEN__
+    // On the web TcpClient is already single-threaded (processNetwork() runs
+    // from the update event) and setUseThread(true) would only log a warning.
     tcp->setUseThread(true);
+#endif
     tcpReceive = tcp->onReceive.listen(
         [this](TcpReceiveEventArgs& a) {
             bool overflow = false;
@@ -540,6 +592,9 @@ bool MQTTClient::connect(const std::string& host, int port,
                           const std::string& username,
                           const std::string& password,
                           int timeoutMs) {
+#ifdef __EMSCRIPTEN__
+    return impl_->webConnect(host, port, clientId, username, password, timeoutMs);
+#endif
     if (impl_->connected) return true;
 
     // Remember the credentials so the auto-reconnect path in yieldLoop()
@@ -572,6 +627,10 @@ bool MQTTClient::connect(const std::string& host, int port,
 }
 
 void MQTTClient::disconnect() {
+#ifdef __EMSCRIPTEN__
+    impl_->webDisconnect();
+    return;
+#endif
     // Stop the send worker first so no more lwmqtt_publish calls race the
     // lwmqtt_disconnect below. Pending queued messages are dropped — caller
     // already returned from publish(), and there's no graceful way to flush
@@ -605,6 +664,14 @@ bool MQTTClient::isConnected() const {
 }
 
 bool MQTTClient::subscribe(const std::string& topic, int qos) {
+#ifdef __EMSCRIPTEN__
+    if (qos < 0 || qos > 2) return false;
+    Impl::OutMsg m;
+    m.kind = Impl::OutMsg::Kind::Subscribe;
+    m.topic = topic;
+    m.qos = qos;
+    return impl_->webEnqueue(std::move(m));
+#endif
     if (!impl_->connected) return false;
     if (qos < 0 || qos > 2) return false;
     lwmqtt_string_t t = lwmqtt_string(topic.c_str());
@@ -614,6 +681,12 @@ bool MQTTClient::subscribe(const std::string& topic, int qos) {
 }
 
 bool MQTTClient::unsubscribe(const std::string& topic) {
+#ifdef __EMSCRIPTEN__
+    Impl::OutMsg m;
+    m.kind = Impl::OutMsg::Kind::Unsubscribe;
+    m.topic = topic;
+    return impl_->webEnqueue(std::move(m));
+#endif
     if (!impl_->connected) return false;
     lwmqtt_string_t t = lwmqtt_string(topic.c_str());
     std::lock_guard<std::mutex> lk(impl_->lwMutex);
@@ -636,6 +709,20 @@ bool MQTTClient::publish(const std::string& topic, const std::string& payload,
 bool MQTTClient::publish(const std::string& topic,
                          const uint8_t* data, size_t len,
                          int qos, bool retain) {
+#ifdef __EMSCRIPTEN__
+    if (qos < 0 || qos > 2) return false;
+    if (qos > 0) {
+        // Not waiting for PUBACK / PUBCOMP is not an option for QoS 1/2 (the
+        // guarantee is the ack), and the web path cannot block for it.
+        impl_->enqueueError("publish: QoS 1 and 2 are not supported on Web, use QoS 0");
+        return false;
+    }
+    Impl::OutMsg m;
+    m.topic   = topic;
+    m.payload.assign(data, data + len);
+    m.retain  = retain;
+    return impl_->webEnqueue(std::move(m));
+#endif
     if (!impl_->connected) return false;
     if (qos < 0 || qos > 2) return false;
     impl_->enqueuePublish(topic, data, len, qos, retain);
@@ -653,6 +740,12 @@ void MQTTClient::Impl::enqueuePublish(const std::string& topic,
     m.payload.assign(data, data + len);
     m.qos     = qos;
     m.retain  = retain;
+    pushOut(std::move(m));
+}
+
+// Bounded queue, drop-oldest. Shared by publish() on native and by publish /
+// subscribe / unsubscribe on Web.
+void MQTTClient::Impl::pushOut(OutMsg&& m) {
     size_t dropped = 0;
     size_t toLog   = 0;
     bool   doLog   = false;
@@ -729,6 +822,9 @@ void MQTTClient::Impl::sendLoop() {
 }
 
 void MQTTClient::update() {
+#ifdef __EMSCRIPTEN__
+    impl_->pumpWeb();
+#endif
     // Drain pending events to the main thread.
     std::queue<Impl::Pending> local;
     {
@@ -817,6 +913,15 @@ void MQTTClient::setAutoReconnect(bool enable, int retryIntervalMs) {
 }
 
 bool MQTTClient::setTransport(std::unique_ptr<TcpClient> transport) {
+#ifdef __EMSCRIPTEN__
+    if (transport) {
+        // The browser does TLS itself: a TLS client inside a WebSocket would
+        // be TLS-in-ws://, which no broker speaks.
+        impl_->enqueueError("setTransport: a custom transport (TLS) is not available on Web; "
+                            "use a wss:// WebSocket URL instead (see README, Web section)");
+        return false;
+    }
+#endif
     // Reject while connected — swapping a live transport out from under
     // the yield thread would race with netRead/netWrite.
     if (isConnected() || impl_->yieldRunning) return false;
@@ -825,5 +930,329 @@ bool MQTTClient::setTransport(std::unique_ptr<TcpClient> transport) {
     impl_->wireTransport();  // re-attach listeners; old ones detach via RAII.
     return true;
 }
+
+// =============================================================================
+// Web path (Emscripten) — single-threaded, driven from update()
+// =============================================================================
+// The browser needs the main thread to complete a WebSocket, and there are no
+// threads, so none of the blocking calls above can be used. Instead of
+// threads, update() runs pumpWeb() once per frame:
+//
+//   Idle -> TransportConnecting -> AwaitConnack -> Connected
+//             ^                                        |
+//             +------ RetryWait <---- (lost / failed) -+   (only with autoReconnect)
+//
+// lwmqtt still builds and parses every packet, but is never allowed to wait:
+//   - netReadWeb() serves bytes from rxBuf and never blocks. lwmqtt is only
+//     asked to read when a COMPLETE packet is already buffered, so a read can
+//     never run dry in the middle of a packet.
+//   - CONNECT / SUBSCRIBE / UNSUBSCRIBE are sent with webSendOnly set: lwmqtt
+//     writes the packet, then its wait for the ack ends at once (the command
+//     timer is expired by netReadWeb) and returns LWMQTT_MISSING_OR_WRONG_PACKET,
+//     which here means "sent". CONNACK / SUBACK / UNSUBACK are consumed by
+//     pumpWeb() itself.
+//   - QoS 1/2 publish is refused (see publish()); QoS 0 needs no ack.
+#ifdef __EMSCRIPTEN__
+
+namespace {
+// MQTT 3.1.1 control packet types (high nibble of the first byte).
+constexpr uint8_t PKT_CONNACK  = 2;
+constexpr uint8_t PKT_SUBACK   = 9;
+constexpr uint8_t PKT_UNSUBACK = 11;
+}
+
+lwmqtt_err_t MQTTClient::Impl::netReadWeb(uint8_t* buf, size_t len, size_t* read) {
+    *read = 0;
+    if (!webSendOnly) {
+        std::lock_guard<std::mutex> lk(rxMutex);
+        if (rxBuf.size() >= len) {
+            for (size_t i = 0; i < len; i++) {
+                buf[i] = rxBuf.front();
+                rxBuf.pop_front();
+            }
+            *read = len;
+            return LWMQTT_SUCCESS;
+        }
+    }
+    // Nothing to read now: end lwmqtt's wait for the rest of this command
+    // (its loops run until the command timer expires).
+    commandDeadline = 0;
+    return LWMQTT_NETWORK_TIMEOUT;
+}
+
+bool MQTTClient::Impl::webAccepting() const {
+    if (webState == WebState::Connected) return true;
+    // Between connect() and CONNACK a publish / subscribe is queued and sent
+    // on connect. During auto-reconnect it is refused, like on native.
+    return webUserAttempt && (webState == WebState::TransportConnecting
+                              || webState == WebState::AwaitConnack);
+}
+
+// publish / subscribe / unsubscribe: queue now, send from pumpWeb(). Bounded
+// (SEND_QUEUE_MAX, drop-oldest) while the connection is still coming up.
+bool MQTTClient::Impl::webEnqueue(OutMsg&& m) {
+    if (!webAccepting()) return false;
+    pushOut(std::move(m));
+    return true;
+}
+
+bool MQTTClient::Impl::webConnect(const std::string& host, int port,
+                                  const std::string& clientId,
+                                  const std::string& username,
+                                  const std::string& password, int timeoutMs) {
+    if (webState == WebState::Connected || webState == WebState::TransportConnecting
+        || webState == WebState::AwaitConnack) {
+        return true;  // already connected, or an attempt is running
+    }
+    lastHost      = host;
+    lastPort      = port;
+    lastClientId  = clientId;
+    lastUser      = username;
+    lastPass      = password;
+    lastTimeoutMs = timeoutMs > 0 ? timeoutMs : 5000;
+    return webStartAttempt(true);
+}
+
+// Start the transport (WebSocket) connect. TcpClient does not wait here on the
+// web; pumpWeb() watches it.
+bool MQTTClient::Impl::webStartAttempt(bool userAttempt) {
+    {
+        std::lock_guard<std::mutex> lk(rxMutex);
+        rxBuf.clear();
+        rxClosed = false;
+    }
+    connected = false;
+    webUserAttempt = userAttempt;
+    if (!tcp->connect(lastHost, lastPort)) {
+        webFail("transport connect failed");
+        return false;
+    }
+    webState = WebState::TransportConnecting;
+    webDeadline = nowMs() + lastTimeoutMs;
+    return true;
+}
+
+// The attempt failed or the session was lost: report, then retry later (only
+// with auto-reconnect) or go idle. A first attempt that fails also retries when
+// auto-reconnect is on, because without a blocking connect() the app cannot
+// react to a return value.
+void MQTTClient::Impl::webFail(const std::string& why) {
+    if (!why.empty()) enqueueError(why);
+    if (connected.exchange(false)) enqueueDisconnect();
+    tcp->disconnect();
+    {
+        std::lock_guard<std::mutex> lk(rxMutex);
+        rxBuf.clear();
+        rxClosed = true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(sendMutex);
+        sendQueue.clear();
+    }
+    webUserAttempt = false;
+    if (autoReconnect) {
+        webState = WebState::RetryWait;
+        webDeadline = nowMs() + retryIntervalMs.load();
+    } else {
+        webState = WebState::Idle;
+    }
+}
+
+void MQTTClient::Impl::webDisconnect() {
+    if (webState == WebState::Connected) {
+        lwmqtt_disconnect(&lw, 200);   // writes DISCONNECT; never waits
+    }
+    connected = false;
+    webState = WebState::Idle;
+    webUserAttempt = false;
+    tcp->disconnect();
+    {
+        std::lock_guard<std::mutex> lk(rxMutex);
+        rxBuf.clear();
+        rxClosed = true;
+    }
+    std::lock_guard<std::mutex> lk(sendMutex);
+    sendQueue.clear();
+}
+
+// Looks at the head of rxBuf. Returns 1 and the packet's total size when a
+// whole packet is buffered, 0 when more bytes are needed, -1 when the header
+// is malformed or the packet can never fit in rxBuf (RX_BUF_MAX).
+int MQTTClient::Impl::webPeekPacket(size_t& total) {
+    std::lock_guard<std::mutex> lk(rxMutex);
+    if (rxBuf.size() < 2) return 0;
+    size_t rem = 0, mult = 1, n = 0;
+    for (;;) {
+        if (1 + n >= rxBuf.size()) return 0;       // remaining length not complete yet
+        const uint8_t b = rxBuf[1 + n];
+        rem += (size_t)(b & 0x7f) * mult;
+        n++;
+        if (!(b & 0x80)) break;
+        if (n == 4) return -1;                      // MQTT allows at most 4 bytes
+        mult *= 128;
+    }
+    total = 1 + n + rem;
+    if (total > RX_BUF_MAX) return -1;
+    return rxBuf.size() >= total ? 1 : 0;
+}
+
+bool MQTTClient::Impl::webTakePacket(std::vector<uint8_t>& out, size_t total) {
+    std::lock_guard<std::mutex> lk(rxMutex);
+    if (rxBuf.size() < total) return false;
+    out.assign(rxBuf.begin(), rxBuf.begin() + total);
+    rxBuf.erase(rxBuf.begin(), rxBuf.begin() + total);
+    return true;
+}
+
+// Send what publish() / subscribe() / unsubscribe() queued. Nothing here waits.
+void MQTTClient::Impl::webFlushQueue() {
+    for (;;) {
+        OutMsg m;
+        {
+            std::lock_guard<std::mutex> lk(sendMutex);
+            if (sendQueue.empty()) return;
+            m = std::move(sendQueue.front());
+            sendQueue.pop_front();
+        }
+        lwmqtt_string_t t = lwmqtt_string(m.topic.c_str());
+        lwmqtt_err_t e = LWMQTT_SUCCESS;
+        const char* what = "publish";
+        if (m.kind == OutMsg::Kind::Publish) {
+            lwmqtt_message_t lm = lwmqtt_default_message;
+            lm.qos         = LWMQTT_QOS0;
+            lm.retained    = m.retain;
+            lm.payload     = m.payload.data();
+            lm.payload_len = m.payload.size();
+            lwmqtt_publish_options_t po = lwmqtt_default_publish_options;
+            e = lwmqtt_publish(&lw, &po, t, lm, 1000);
+        } else {
+            webSendOnly = true;
+            if (m.kind == OutMsg::Kind::Subscribe) {
+                what = "subscribe";
+                lwmqtt_qos_t q = (lwmqtt_qos_t)m.qos;
+                e = lwmqtt_subscribe(&lw, 1, &t, &q, 1000);
+            } else {
+                what = "unsubscribe";
+                e = lwmqtt_unsubscribe(&lw, 1, &t, 1000);
+            }
+            webSendOnly = false;
+            if (e == LWMQTT_MISSING_OR_WRONG_PACKET) e = LWMQTT_SUCCESS;  // sent, ack comes later
+        }
+        if (e == LWMQTT_NETWORK_FAILED_WRITE) {
+            webFail(std::string(what) + ": write failed, connection lost");
+            return;
+        }
+        if (e != LWMQTT_SUCCESS) {
+            enqueueError(std::string(what) + ": lwmqtt error " + std::to_string((int)e));
+        }
+    }
+}
+
+void MQTTClient::Impl::pumpWeb() {
+    switch (webState) {
+        case WebState::Idle:
+            return;
+
+        case WebState::RetryWait:
+            if (nowMs() >= webDeadline) webStartAttempt(false);
+            return;
+
+        case WebState::TransportConnecting: {
+            if (tcp->isConnected()) {
+                // The WebSocket is open: send CONNECT. lwmqtt would now wait
+                // for CONNACK; webSendOnly makes it return right after the write.
+                lwmqtt_return_code_t rc = LWMQTT_UNKNOWN_RETURN_CODE;
+                webSendOnly = true;
+                lwmqtt_err_t e = connectPacket(1000, rc);
+                webSendOnly = false;
+                if (e != LWMQTT_MISSING_OR_WRONG_PACKET) {
+                    webFail("CONNECT failed err=" + std::to_string((int)e));
+                    return;
+                }
+                webState = WebState::AwaitConnack;
+                webDeadline = nowMs() + lastTimeoutMs;
+            } else if (!tcp->isConnecting()) {
+                webFail("transport connect failed");   // TcpClient's own error is reported too
+            } else if (nowMs() >= webDeadline) {
+                webFail("transport connect timeout");
+            }
+            return;
+        }
+
+        case WebState::AwaitConnack: {
+            size_t total = 0;
+            const int r = webPeekPacket(total);
+            if (r < 0) { webFail("malformed packet while waiting for CONNACK"); return; }
+            if (r == 1) {
+                std::vector<uint8_t> pkt;
+                webTakePacket(pkt, total);
+                if ((pkt[0] >> 4) != PKT_CONNACK || pkt.size() != 4) {
+                    webFail("CONNECT failed: broker did not answer with CONNACK");
+                } else if (pkt[3] != LWMQTT_CONNECTION_ACCEPTED) {
+                    webFail("CONNECT failed rc=" + std::to_string((int)pkt[3]));
+                } else {
+                    connected = true;
+                    webState = WebState::Connected;
+                    enqueueConnect();
+                    webFlushQueue();
+                }
+                return;
+            }
+            if (!tcp->isConnected() || rxClosed) {
+                webFail("connection closed before CONNACK");
+            } else if (nowMs() >= webDeadline) {
+                webFail("CONNECT timeout (no CONNACK)");
+            }
+            return;
+        }
+
+        case WebState::Connected:
+            break;
+    }
+
+    // ---- Connected: receive, keep-alive, send --------------------------------
+    // Packets are handled before a transport close is looked at, so the last
+    // PUBLISH before a FIN is not lost.
+    for (size_t i = 0; i < WEB_MAX_PACKETS_PER_FRAME; i++) {
+        size_t total = 0;
+        const int r = webPeekPacket(total);
+        if (r == 0) break;
+        if (r < 0) { webFail("incoming packet malformed or larger than the receive buffer"); return; }
+
+        uint8_t type;
+        {
+            std::lock_guard<std::mutex> lk(rxMutex);
+            type = rxBuf[0] >> 4;
+        }
+        if (type == PKT_SUBACK || type == PKT_UNSUBACK || total > BUF) {
+            // Acks nobody waits for here, and packets lwmqtt's read buffer
+            // cannot hold (dropped, as lwmqtt_drop_overflow does on native).
+            std::vector<uint8_t> pkt;
+            webTakePacket(pkt, total);
+            if (type == PKT_SUBACK && !pkt.empty() && pkt.back() == 0x80) {
+                enqueueError("subscribe refused by the broker");
+            }
+            continue;
+        }
+        // Whole packet is buffered, so lwmqtt reads it without waiting. It
+        // calls msgCb for PUBLISH and answers QoS 1/2 on its own.
+        lwmqtt_err_t e = lwmqtt_yield(&lw, 0, 100);
+        if (e != LWMQTT_SUCCESS) {
+            webFail("lwmqtt_yield: " + std::to_string((int)e));
+            return;
+        }
+    }
+
+    if (!connected || rxClosed) { webFail(""); return; }   // peer closed; onDisconnect was queued
+
+    lwmqtt_err_t e = lwmqtt_keep_alive(&lw, 100);
+    if (e != LWMQTT_SUCCESS) {
+        webFail("lwmqtt_keep_alive: " + std::to_string((int)e));
+        return;
+    }
+    webFlushQueue();
+}
+
+#endif // __EMSCRIPTEN__
 
 } // namespace tcx::mqtt

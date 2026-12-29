@@ -20,6 +20,10 @@
  * (TCXMQTT_HOST / TCXMQTT_PORT / TCXMQTT_USER / TCXMQTT_PASS / TCXMQTT_TOPIC)
  * if set, otherwise the defaults in tcApp.h target a local mosquitto at
  * localhost:1883.
+ *
+ * Web build: there are no environment variables, so the defaults apply
+ * (localhost:9001, the broker's WebSocket listener). See the README, Web
+ * section.
  */
 
 #include "tcApp.h"
