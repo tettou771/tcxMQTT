@@ -1,5 +1,6 @@
 // =============================================================================
-// tcxMQTTClient.cpp - implementation (lwmqtt + TrussC TcpClient bridge)
+// tcxMQTTClient.cpp - implementation (lwmqtt + TrussC TcpClient bridge;
+// Web: lwmqtt + browser WebSocket)
 // =============================================================================
 
 #include "tcxMQTTClient.h"
@@ -20,6 +21,11 @@ extern "C" {
 #include <random>
 #include <thread>
 #include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/websocket.h>
+#endif
 
 using namespace ::trussc;
 
@@ -46,6 +52,7 @@ struct MQTTClient::Impl {
     // Held by unique_ptr so the user can swap in a TlsClient (or any
     // other TcpClient subclass) via MQTTClient::setTransport(). Default
     // is plain TcpClient, constructed in MQTTClient::MQTTClient().
+    // (Web: unused and never created, the transport is a browser WebSocket.)
     std::unique_ptr<TcpClient> tcp;
     EventListener tcpConnect;
     EventListener tcpReceive;
@@ -157,6 +164,20 @@ struct MQTTClient::Impl {
     bool     webSendOnly = false;     // netRead() must not wait or consume (see netReadWeb)
     static constexpr size_t WEB_MAX_PACKETS_PER_FRAME = 1024;
 
+    // The transport: one browser WebSocket per attempt, created with the full
+    // URL and the subprotocol "mqtt". Callbacks run on the main thread, between
+    // frames (never inside pumpWeb()). The socket is always closed AND deleted
+    // by wsClose(); deleting clears its callbacks, so nothing can reach this
+    // object after that.
+    EMSCRIPTEN_WEBSOCKET_T ws = 0;   // 0 = no socket
+    bool     wsOpen = false;         // onopen seen, not closed since
+    bool wsStart(const std::string& url, std::string& err);
+    void wsClose();
+    static bool wsOnOpen(int, const EmscriptenWebSocketOpenEvent* e, void* ud);
+    static bool wsOnMessage(int, const EmscriptenWebSocketMessageEvent* e, void* ud);
+    static bool wsOnError(int, const EmscriptenWebSocketErrorEvent* e, void* ud);
+    static bool wsOnClose(int, const EmscriptenWebSocketCloseEvent* e, void* ud);
+
     lwmqtt_err_t netReadWeb(uint8_t* buf, size_t len, size_t* read);
     bool webConnect(const std::string& host, int port, const std::string& clientId,
                     const std::string& username, const std::string& password, int timeoutMs);
@@ -250,11 +271,23 @@ lwmqtt_err_t MQTTClient::Impl::netWrite(void* ref, uint8_t* buf, size_t len,
         *sent = 0;
         return LWMQTT_NETWORK_FAILED_WRITE;
     }
+#ifdef __EMSCRIPTEN__
+    // One MQTT packet = one binary WebSocket frame. Never sent before onopen
+    // (a CONNECTING socket would throw in the browser).
+    if (!self->wsOpen
+        || emscripten_websocket_send_binary(self->ws, buf, (uint32_t)len) != EMSCRIPTEN_RESULT_SUCCESS) {
+        *sent = 0;
+        return LWMQTT_NETWORK_FAILED_WRITE;
+    }
+    *sent = len;
+    return LWMQTT_SUCCESS;
+#else
     // TrussC TcpClient::send is best-effort synchronous (writes to OS socket).
     // We treat the whole buffer as written if send returns true.
     bool ok = self->tcp->send(reinterpret_cast<const char*>(buf), len);
     *sent = ok ? len : 0;
     return ok ? LWMQTT_SUCCESS : LWMQTT_NETWORK_FAILED_WRITE;
+#endif
 }
 
 // =============================================================================
@@ -512,16 +545,30 @@ bool MQTTClient::Impl::tryConnectInternal() {
 // MQTTClient public methods
 // =============================================================================
 
+namespace {
+// ASCII case-insensitive prefix test.
+bool startsWithNoCase(const std::string& s, const char* prefix) {
+    for (size_t i = 0; prefix[i]; i++) {
+        if (i >= s.size()) return false;
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != prefix[i]) return false;
+    }
+    return true;
+}
+// True when `host` starts with "ws://" or "wss://".
+[[maybe_unused]] bool hasWsScheme(const std::string& host) {
+    return startsWithNoCase(host, "ws://") || startsWithNoCase(host, "wss://");
+}
+}
+
 // Subscribe Impl to the current transport's receive/disconnect/error events.
 // Called from the constructor (default TcpClient) and from setTransport()
 // (user-supplied subclass, typically TlsClient). Replaces any existing
 // subscriptions — old EventListeners RAII-detach when overwritten.
 void MQTTClient::Impl::wireTransport() {
-#ifndef __EMSCRIPTEN__
-    // On the web TcpClient is already single-threaded (processNetwork() runs
-    // from the update event) and setUseThread(true) would only log a warning.
+#ifndef __EMSCRIPTEN__   // Web has no TcpClient transport (see the Web path section)
     tcp->setUseThread(true);
-#endif
     tcpReceive = tcp->onReceive.listen(
         [this](TcpReceiveEventArgs& a) {
             bool overflow = false;
@@ -557,11 +604,14 @@ void MQTTClient::Impl::wireTransport() {
         [this](TcpErrorEventArgs& a) {
             enqueueError("transport: " + a.message);
         });
+#endif
 }
 
 MQTTClient::MQTTClient() : impl_(std::make_unique<Impl>()) {
     impl_->owner = this;
+#ifndef __EMSCRIPTEN__
     impl_->tcp = std::make_unique<TcpClient>();
+#endif
 
     lwmqtt_init(&impl_->lw,
                 impl_->writeBuf, Impl::BUF,
@@ -580,6 +630,7 @@ MQTTClient::MQTTClient() : impl_(std::make_unique<Impl>()) {
 
     // Wire transport events: bytes in -> rxBuf, disconnect -> rxClosed,
     // errors -> onError. Sends are pushed synchronously by netWrite.
+    // (Web: no-op, the WebSocket callbacks are attached per socket.)
     impl_->wireTransport();
 }
 
@@ -595,6 +646,13 @@ bool MQTTClient::connect(const std::string& host, int port,
 #ifdef __EMSCRIPTEN__
     return impl_->webConnect(host, port, clientId, username, password, timeoutMs);
 #endif
+    // ws:// and wss:// URLs are a Web-only form. Plain hosts behave as before.
+    if (hasWsScheme(host)) {
+        impl_->enqueueError("connect: ws:// and wss:// URLs are Web-only; on native, "
+                            "use a plain host name, and for TLS (MQTTS) call "
+                            "setTransport() with a tcxTls TlsClient");
+        return false;
+    }
     if (impl_->connected) return true;
 
     // Remember the credentials so the auto-reconnect path in yieldLoop()
@@ -660,7 +718,11 @@ void MQTTClient::disconnect() {
 }
 
 bool MQTTClient::isConnected() const {
+#ifdef __EMSCRIPTEN__
+    return impl_->connected && impl_->wsOpen;
+#else
     return impl_->connected && impl_->tcp->isConnected();
+#endif
 }
 
 bool MQTTClient::subscribe(const std::string& topic, int qos) {
@@ -918,9 +980,11 @@ bool MQTTClient::setTransport(std::unique_ptr<TcpClient> transport) {
         // The browser does TLS itself: a TLS client inside a WebSocket would
         // be TLS-in-ws://, which no broker speaks.
         impl_->enqueueError("setTransport: a custom transport (TLS) is not available on Web; "
-                            "use a wss:// WebSocket URL instead (see README, Web section)");
+                            "put wss:// in the host string instead, "
+                            "connect(\"wss://host/path\", port) (see README, Web section)");
         return false;
     }
+    return true;   // nullptr = default transport, which is the only one on Web
 #endif
     // Reject while connected — swapping a live transport out from under
     // the yield thread would race with netRead/netWrite.
@@ -952,6 +1016,12 @@ bool MQTTClient::setTransport(std::unique_ptr<TcpClient> transport) {
 //     which here means "sent". CONNACK / SUBACK / UNSUBACK are consumed by
 //     pumpWeb() itself.
 //   - QoS 1/2 publish is refused (see publish()); QoS 0 needs no ack.
+//
+// Transport: Emscripten's WebSocket API (emscripten/websocket.h, link
+// -lwebsocket.js), NOT the core TcpClient. The URL (ws:// or wss://), the path
+// and the subprotocol "mqtt" are per socket, so clients in one app can use
+// different schemes. Incoming bytes go to rxBuf (bounded by RX_BUF_MAX), as
+// the native TcpClient receive callback does.
 #ifdef __EMSCRIPTEN__
 
 namespace {
@@ -959,6 +1029,146 @@ namespace {
 constexpr uint8_t PKT_CONNACK  = 2;
 constexpr uint8_t PKT_SUBACK   = 9;
 constexpr uint8_t PKT_UNSUBACK = 11;
+
+// Browser check run before emscripten_websocket_new(): that call does
+// `new WebSocket(url)`, and a malformed URL or a blocked mixed-content ws://
+// makes the browser THROW, which would unwind straight through the wasm frames.
+// Returns 0 = ok, 1 = malformed URL, 2 = ws:// from an https page.
+EM_JS(int, tcxmqtt_ws_precheck, (const char* url), {
+    var u = UTF8ToString(url);
+    var p;
+    try { p = new URL(u); } catch (e) { return 1; }
+    if (p.protocol !== 'ws:' && p.protocol !== 'wss:') return 1;
+    if (p.protocol === 'ws:' && typeof location !== 'undefined' && location.protocol === 'https:') {
+        var h = p.hostname;
+        var local = (h === 'localhost' || h === '127.0.0.1' || h === '[::1]'
+                     || h.slice(-10) === '.localhost');
+        if (!local) return 2;
+    }
+    return 0;
+});
+
+// "[ws[s]://]host[/path]" + port -> "ws[s]://host:port[/path]".
+// Returns false with `err` set when the host string cannot be used.
+bool buildWsUrl(const std::string& hostArg, int port, std::string& url, std::string& err) {
+    std::string scheme = "ws";
+    std::string rest = hostArg;
+    if (startsWithNoCase(rest, "wss://"))      { scheme = "wss"; rest = rest.substr(6); }
+    else if (startsWithNoCase(rest, "ws://"))  { rest = rest.substr(5); }
+    else if (rest.find("://") != std::string::npos) {
+        err = "connect: unsupported URL scheme in \"" + hostArg + "\" (use ws:// or wss://, or none)";
+        return false;
+    }
+    const size_t slash = rest.find('/');
+    const std::string hostPart = slash == std::string::npos ? rest : rest.substr(0, slash);
+    const std::string path     = slash == std::string::npos ? "" : rest.substr(slash);
+    if (hostPart.empty() || port < 1 || port > 65535) {
+        err = "connect: malformed WebSocket URL (host \"" + hostArg + "\", port " + std::to_string(port) + ")";
+        return false;
+    }
+    for (char c : hostPart + path) {
+        if ((unsigned char)c <= 0x20 || c == 0x7f || c == '@' || c == '?' || c == '#' || c == '\\') {
+            err = "connect: malformed WebSocket URL (invalid character in \"" + hostArg + "\")";
+            return false;
+        }
+    }
+    url = scheme + "://" + hostPart + ":" + std::to_string(port) + path;
+    return true;
+}
+}
+
+// ---- WebSocket callbacks (main thread, between frames) ---------------------
+// userData is the Impl. The socket handle is compared as well, so an event of
+// a socket that is no longer the current one is ignored.
+
+bool MQTTClient::Impl::wsOnOpen(int, const EmscriptenWebSocketOpenEvent* e, void* ud) {
+    auto* self = static_cast<Impl*>(ud);
+    if (e->socket == self->ws) self->wsOpen = true;
+    return true;
+}
+
+bool MQTTClient::Impl::wsOnMessage(int, const EmscriptenWebSocketMessageEvent* e, void* ud) {
+    auto* self = static_cast<Impl*>(ud);
+    if (e->socket != self->ws) return true;
+    if (e->isText) {
+        // MQTT over WebSocket is binary only. The session cannot continue.
+        self->enqueueError("WebSocket: text frame received, MQTT needs binary frames");
+        std::lock_guard<std::mutex> lk(self->rxMutex);
+        self->rxClosed = true;
+        return true;
+    }
+    bool overflow = false;
+    {
+        std::lock_guard<std::mutex> lk(self->rxMutex);
+        if (self->rxClosed) return true;   // already ending: drop, do not grow
+        if (self->rxBuf.size() + e->numBytes > RX_BUF_MAX) {
+            overflow = true;
+            self->rxClosed = true;
+        } else {
+            self->rxBuf.insert(self->rxBuf.end(), e->data, e->data + e->numBytes);
+        }
+    }
+    if (overflow) self->enqueueError("rx buffer overflow (>1MiB queued)");
+    return true;
+}
+
+bool MQTTClient::Impl::wsOnError(int, const EmscriptenWebSocketErrorEvent* e, void* ud) {
+    // The browser gives no detail; onclose follows. Just end the session.
+    auto* self = static_cast<Impl*>(ud);
+    if (e->socket != self->ws) return true;
+    std::lock_guard<std::mutex> lk(self->rxMutex);
+    self->rxClosed = true;
+    return true;
+}
+
+bool MQTTClient::Impl::wsOnClose(int, const EmscriptenWebSocketCloseEvent* e, void* ud) {
+    auto* self = static_cast<Impl*>(ud);
+    if (e->socket != self->ws) return true;
+    self->wsOpen = false;
+    std::lock_guard<std::mutex> lk(self->rxMutex);
+    self->rxClosed = true;
+    return true;
+}
+
+// Create the socket for `url` (full ws:// or wss:// URL). On failure `err`
+// says why and no socket is left behind.
+bool MQTTClient::Impl::wsStart(const std::string& url, std::string& err) {
+    const int pre = tcxmqtt_ws_precheck(url.c_str());
+    if (pre == 1) { err = "transport connect failed: malformed WebSocket URL " + url; return false; }
+    if (pre == 2) {
+        err = "transport connect failed: " + url + " is blocked from an https page "
+              "(mixed content), use wss://";
+        return false;
+    }
+    EmscriptenWebSocketCreateAttributes attr;
+    emscripten_websocket_init_create_attributes(&attr);
+    attr.url = url.c_str();
+    attr.protocols = "mqtt";   // brokers require this subprotocol
+    EMSCRIPTEN_WEBSOCKET_T h = emscripten_websocket_new(&attr);
+    if (h <= 0) {
+        err = "transport connect failed: WebSocket could not be created for " + url
+              + " (code " + std::to_string((int)h) + ")";
+        return false;
+    }
+    ws = h;
+    wsOpen = false;
+    emscripten_websocket_set_onopen_callback(h, this, &Impl::wsOnOpen);
+    emscripten_websocket_set_onmessage_callback(h, this, &Impl::wsOnMessage);
+    emscripten_websocket_set_onerror_callback(h, this, &Impl::wsOnError);
+    emscripten_websocket_set_onclose_callback(h, this, &Impl::wsOnClose);
+    return true;
+}
+
+// Close and delete the current socket (safe when there is none). Deleting
+// clears the browser-side callbacks, so none can fire afterwards, even though
+// the close handshake finishes in the background.
+void MQTTClient::Impl::wsClose() {
+    if (ws > 0) {
+        emscripten_websocket_close(ws, 1000, nullptr);
+        emscripten_websocket_delete(ws);
+    }
+    ws = 0;
+    wsOpen = false;
 }
 
 lwmqtt_err_t MQTTClient::Impl::netReadWeb(uint8_t* buf, size_t len, size_t* read) {
@@ -1013,8 +1223,8 @@ bool MQTTClient::Impl::webConnect(const std::string& host, int port,
     return webStartAttempt(true);
 }
 
-// Start the transport (WebSocket) connect. TcpClient does not wait here on the
-// web; pumpWeb() watches it.
+// Start the transport (WebSocket) connect. It does not wait here;
+// pumpWeb() watches it.
 bool MQTTClient::Impl::webStartAttempt(bool userAttempt) {
     {
         std::lock_guard<std::mutex> lk(rxMutex);
@@ -1023,8 +1233,10 @@ bool MQTTClient::Impl::webStartAttempt(bool userAttempt) {
     }
     connected = false;
     webUserAttempt = userAttempt;
-    if (!tcp->connect(lastHost, lastPort)) {
-        webFail("transport connect failed");
+    wsClose();
+    std::string url, err;
+    if (!buildWsUrl(lastHost, lastPort, url, err) || !wsStart(url, err)) {
+        webFail(err);
         return false;
     }
     webState = WebState::TransportConnecting;
@@ -1039,7 +1251,7 @@ bool MQTTClient::Impl::webStartAttempt(bool userAttempt) {
 void MQTTClient::Impl::webFail(const std::string& why) {
     if (!why.empty()) enqueueError(why);
     if (connected.exchange(false)) enqueueDisconnect();
-    tcp->disconnect();
+    wsClose();
     {
         std::lock_guard<std::mutex> lk(rxMutex);
         rxBuf.clear();
@@ -1065,7 +1277,7 @@ void MQTTClient::Impl::webDisconnect() {
     connected = false;
     webState = WebState::Idle;
     webUserAttempt = false;
-    tcp->disconnect();
+    wsClose();
     {
         std::lock_guard<std::mutex> lk(rxMutex);
         rxBuf.clear();
@@ -1158,7 +1370,7 @@ void MQTTClient::Impl::pumpWeb() {
             return;
 
         case WebState::TransportConnecting: {
-            if (tcp->isConnected()) {
+            if (wsOpen) {
                 // The WebSocket is open: send CONNECT. lwmqtt would now wait
                 // for CONNACK; webSendOnly makes it return right after the write.
                 lwmqtt_return_code_t rc = LWMQTT_UNKNOWN_RETURN_CODE;
@@ -1171,8 +1383,9 @@ void MQTTClient::Impl::pumpWeb() {
                 }
                 webState = WebState::AwaitConnack;
                 webDeadline = nowMs() + lastTimeoutMs;
-            } else if (!tcp->isConnecting()) {
-                webFail("transport connect failed");   // TcpClient's own error is reported too
+            } else if (rxClosed) {
+                webFail("transport connect failed: the WebSocket closed before it opened "
+                       "(broker down, wrong port or path, ws:// vs wss:// mismatch, or a TLS error)");
             } else if (nowMs() >= webDeadline) {
                 webFail("transport connect timeout");
             }
@@ -1198,7 +1411,7 @@ void MQTTClient::Impl::pumpWeb() {
                 }
                 return;
             }
-            if (!tcp->isConnected() || rxClosed) {
+            if (!wsOpen || rxClosed) {
                 webFail("connection closed before CONNACK");
             } else if (nowMs() >= webDeadline) {
                 webFail("CONNECT timeout (no CONNACK)");

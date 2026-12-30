@@ -124,8 +124,9 @@ transports at runtime.
 ## Web (browser, Emscripten)
 
 The addon runs in Web builds too. A browser cannot open a raw TCP socket, so
-it talks to the broker over **MQTT-over-WebSocket**. The addon sets the
-required WebSocket subprotocol (`mqtt`) for you.
+it talks to the broker over **MQTT-over-WebSocket**. The addon opens the
+browser's WebSocket itself and sets the required subprotocol (`mqtt`) for
+you. No link flag is needed.
 
 **The broker needs a WebSocket listener.** For mosquitto, add two lines next
 to the usual `listener 1883`:
@@ -190,35 +191,52 @@ and run without edits against such a broker.
 
 ### URL, path and TLS
 
-The page connects to `ws://<host>:<port>/`. Passwords are sent in the clear
-over `ws://`; use `wss://` for anything but a local broker. A page served
-over `https://` is not allowed to open `ws://` at all (mixed content), so it
-needs `wss://` anyway.
+On Web the WebSocket scheme is written in the host string of `connect()`.
+With no scheme, or `ws://`, the page opens `ws://<host>:<port>/`. With
+`wss://` it opens a TLS WebSocket. Passwords are sent in the clear over
+`ws://`; use `wss://` for anything but a local broker. A page served over
+`https://` is not allowed to open `ws://` (mixed content, except for
+localhost), so it needs `wss://` anyway.
+
+```cpp
+// tcApp.h
+MQTTClient mqtt;
+
+// tcApp.cpp
+void tcApp::setup() {
+    mqtt.connect("wss://broker.example.com/mqtt", 443);
+}
+
+void tcApp::update() {
+    mqtt.update();
+}
+```
 
 - **A path** (brokers such as EMQX, HiveMQ or AWS IoT serve MQTT on
-  `/mqtt`): put it after the host, `mqtt.connect("broker.example.com/mqtt", 8083)`.
+  `/mqtt`): put it after the host, with or without a scheme:
+  `"broker.example.com/mqtt"` or `"wss://broker.example.com/mqtt"`.
 - **`wss://`**: TLS is done by the browser, not by the addon, so no
-  certificate code is involved. The scheme is an Emscripten link setting,
-  `-sWEBSOCKET_URL=wss://`, for example when configuring the web build:
-
-  ```bash
-  cmake --preset web -DCMAKE_EXE_LINKER_FLAGS=-sWEBSOCKET_URL=wss://
-  ```
-
-  Emscripten's other route, `Module['websocket'] = { url: 'wss://' }`, only
-  works when it is set in the page before the program starts (it needs a
-  custom HTML shell); assigning it from C++ afterwards has no effect.
-
+  certificate code is involved. The broker needs a certificate the browser
+  trusts.
+- **Several clients** in one app may use different schemes, each one has its
+  own WebSocket.
+- **No link flag.** Older versions of this README told you to link with
+  `-sWEBSOCKET_URL=wss://`. That flag is not needed and is not used any
+  more; remove it from your build if you added it.
+- **Native builds** do not take URLs: `connect("wss://...", port)` returns
+  `false` and fires one `onError` saying WebSocket URLs are Web-only. For TLS
+  on native, use `setTransport()` with `tcxTls`.
 - **`setTransport()` / `tcxTls` cannot be used on Web.** `setTransport()`
-  with a `TlsClient` returns `false` and fires `onError` telling you to use
-  `wss://`. `example-tlsPubSub` therefore does not run on Web.
+  with a `TlsClient` returns `false` and fires `onError` telling you to put
+  `wss://` in the host string. `example-tlsPubSub` therefore does not run on
+  Web.
 
 ### Not supported / not verified on Web
 
 - Publishing with QoS 1 / 2 (see above).
-- A real `wss://` broker was not tested (it needs a certificate). Tested:
-  the link setting makes the page open `wss://host:port/` (a plain-text
-  test broker answered by a failed TLS handshake and `onError`).
+- `wss://` was tested against a local broker with a self-signed certificate
+  (Chrome started with a flag that accepts it), not against a public broker
+  with a certificate from a CA.
 - Browsers other than Chrome, and a background tab: browsers stop calling
   `requestAnimationFrame` for hidden tabs, so no frames means no
   keep-alive pings and the broker may drop the client (with auto-reconnect it

@@ -42,11 +42,13 @@ if(NOT MSVC)
     )
 endif()
 
-# Web (Emscripten): the browser reaches an MQTT broker over WebSocket, and
-# brokers require the WebSocket subprotocol "mqtt" (Emscripten defaults to
-# "binary"). INTERFACE so it lands on the app's link line, not on this library.
+# Web (Emscripten): the browser reaches an MQTT broker over WebSocket. The addon
+# uses Emscripten's WebSocket API (emscripten/websocket.h) directly, with the
+# full ws:// or wss:// URL and the subprotocol "mqtt" set per socket in code, so
+# no -sWEBSOCKET_URL / -sWEBSOCKET_SUBPROTOCOL link flag is needed (or used).
+# INTERFACE so the library lands on the app's link line, not on this library.
 if(EMSCRIPTEN)
-    target_link_options(tcxMQTT INTERFACE -sWEBSOCKET_SUBPROTOCOL=mqtt)
+    target_link_options(tcxMQTT INTERFACE "SHELL:-lwebsocket.js")
 endif()
 
 message(STATUS "[tcxMQTT] Addon loaded")
