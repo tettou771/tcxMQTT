@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// tcxMQTTClient.h - MQTT 3.1.1 client (lwmqtt + TrussC TcpClient)
+// tcxMQTTClient.h - MQTT 3.1.1 client (lwmqtt + TrussC TcpClient; Web: browser WebSocket)
 // =============================================================================
 // Two usage patterns supported:
 //   - async: register listeners on the Event<T> members (RAII, see TrussC docs)
@@ -50,6 +50,15 @@ public:
     // publish() and subscribe() may be called right after connect() returns;
     // they are queued and sent once connected. `host` may carry a path
     // ("broker.example.com/mqtt") for brokers that serve MQTT on one.
+    //
+    // Web: the WebSocket scheme is written in `host`:
+    //   mqtt.connect("broker.example.com", 9001);                  // ws://
+    //   mqtt.connect("ws://broker.example.com/mqtt", 9001);        // ws://
+    //   mqtt.connect("wss://broker.example.com/mqtt", 443);        // TLS
+    // No scheme means ws://. Clients in one app can use different schemes.
+    // Native: a host starting with ws:// or wss:// makes connect() return false
+    // and fire one onError (WebSocket URLs are Web-only; for TLS use
+    // setTransport() with tcxTls). A host without a scheme works as always.
     bool connect(const std::string& host, int port,
                  const std::string& clientId = "",
                  const std::string& username = "",
@@ -152,7 +161,8 @@ public:
     // nullptr resets to the default plain TcpClient.
     //
     // Web: a custom transport (TLS) cannot be used; this returns false and
-    // fires onError. Use a wss:// WebSocket URL instead (README, Web section).
+    // fires onError. Write wss:// in the host string of connect() instead
+    // (README, Web section).
     bool setTransport(std::unique_ptr<::trussc::TcpClient> transport);
 
 private:
